@@ -108,6 +108,23 @@ class Selector {
 
 		this.editor.selected = object;
 		this.editor.config.setKey( 'selected', uuid );
+		if ( object?.userData?.ifc ) {
+
+			this.editor.selectIfcElement( {
+				modelId: object.userData.ifc.modelId,
+				rootUuid: object.userData.ifc.rootUuid || null,
+				localId: Number( object.userData.ifc.localId ?? object.userData.ifc.expressId ),
+				localIds: [ Number( object.userData.ifc.localId ?? object.userData.ifc.expressId ) ],
+				expressId: Number( object.userData.ifc.expressId ?? object.userData.ifc.localId ),
+				ifcClass: object.userData.ifc.ifcClass,
+				objectUuid: object.uuid
+			} );
+
+		} else {
+
+			this.editor.selectIfcElement( null );
+
+		}
 
 		this.signals.objectSelected.dispatch( object );
 

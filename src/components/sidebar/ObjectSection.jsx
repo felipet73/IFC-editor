@@ -6,6 +6,7 @@ import { SetPositionCommand } from '../../editor/legacy/core/commands/SetPositio
 import { SetRotationCommand } from '../../editor/legacy/core/commands/SetRotationCommand.js';
 import { SetScaleCommand } from '../../editor/legacy/core/commands/SetScaleCommand.js';
 import { SetValueCommand } from '../../editor/legacy/core/commands/SetValueCommand.js';
+import { applyIfcElementPrs, updateIfcItemAttributes } from '../../editor/runtime/ifcEditing.js';
 
 function toFixedValues(vectorLike, digits = 3) {
   return {
@@ -20,6 +21,24 @@ function parseNumber(value, fallback) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+function readIfcValue(value) {
+  if (value && typeof value === 'object' && 'value' in value) return value.value;
+  return value;
+}
+
+function formatIfcValue(value) {
+  const resolved = readIfcValue(value);
+  if (resolved === null || resolved === undefined) return '-';
+  if (typeof resolved === 'string' || typeof resolved === 'number' || typeof resolved === 'boolean') return String(resolved);
+  if (Array.isArray(resolved)) return `${resolved.length} items`;
+  try {
+    const text = JSON.stringify(resolved);
+    return text.length > 140 ? `${text.slice(0, 140)}...` : text;
+  } catch {
+    return String(resolved);
+  }
+}
+
 export function ObjectSection({ editor, selected }) {
   const [name, setName] = useState('');
   const [position, setPosition] = useState({ x: 0, y: 0, z: 0 });
@@ -31,8 +50,36 @@ export function ObjectSection({ editor, selected }) {
   const [frustumCulled, setFrustumCulled] = useState(true);
   const [matrixAutoUpdate, setMatrixAutoUpdate] = useState(true);
   const [renderOrder, setRenderOrder] = useState(0);
+  const [ifcProps, setIfcProps] = useState(null);
+  const [ifcPropsLoading, setIfcPropsLoading] = useState(false);
+  const [ifcPropsError, setIfcPropsError] = useState('');
+  const [ifcName, setIfcName] = useState('');
+  const [ifcAttrKey, setIfcAttrKey] = useState('Description');
+  const [ifcAttrValue, setIfcAttrValue] = useState('');
 
   const canEdit = useMemo(() => !!selected && !!selected.parent, [selected]);
+  const ifcMeta = useMemo(() => {
+    const ifc = selected?.userData?.ifc || editor.selectedIfcElement;
+    if (!ifc) return null;
+    const modelId = String(ifc.modelId || '');
+    const localId = Number(ifc.localId ?? ifc.expressId);
+    if (!modelId || !Number.isFinite(localId)) return null;
+    return {
+      modelId,
+      rootUuid: ifc.rootUuid || null,
+      localId,
+      expressId: localId,
+      ifcClass: String(ifc.ifcClass || '').toUpperCase() || 'IFCUNKNOWN'
+    };
+  }, [selected]);
+
+  const ifcPropertyRows = useMemo(() => {
+    if (!ifcProps || typeof ifcProps !== 'object') return [];
+    return Object.entries(ifcProps)
+      .filter(([key]) => !key.startsWith('_'))
+      .slice(0, 25)
+      .map(([key, value]) => ({ key, value: formatIfcValue(value) }));
+  }, [ifcProps]);
 
   useEffect(() => {
     if (!selected) {
@@ -46,6 +93,11 @@ export function ObjectSection({ editor, selected }) {
       setFrustumCulled(true);
       setMatrixAutoUpdate(true);
       setRenderOrder(0);
+      setIfcProps(null);
+      setIfcPropsError('');
+      setIfcPropsLoading(false);
+      setIfcName('');
+      setIfcAttrValue('');
       return;
     }
 
@@ -67,16 +119,84 @@ export function ObjectSection({ editor, selected }) {
     setRenderOrder(Number(selected.renderOrder ?? 0));
   }, [selected]);
 
+  useEffect(() => {
+    if (!ifcMeta) {
+      setIfcProps(null);
+      setIfcPropsError('');
+      setIfcPropsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const loadIfcProperties = async () => {
+      setIfcPropsLoading(true);
+      setIfcPropsError('');
+      try {
+        const ifcRuntime = editor.runtime?.ifc;
+        const index = ifcMeta.rootUuid
+          ? ifcRuntime?.indicesByRootUuid?.[ifcMeta.rootUuid]
+          : ifcRuntime?.indicesByModelId?.[ifcMeta.modelId];
+        const model = index?.model;
+        if (!model) throw new Error('Model runtime not available');
+        const data = await model.getItemsData([ifcMeta.localId]);
+      if (cancelled) return;
+        const nextProps = data?.[0] || null;
+        setIfcProps(nextProps);
+        const currentName = readIfcValue(nextProps?.Name);
+        setIfcName(typeof currentName === 'string' ? currentName : '');
+        const currentAttr = readIfcValue(nextProps?.[ifcAttrKey]);
+        setIfcAttrValue(currentAttr === null || currentAttr === undefined ? '' : String(currentAttr));
+      } catch (error) {
+        if (cancelled) return;
+        setIfcProps(null);
+        setIfcPropsError(error?.message || 'Failed to load IFC properties');
+      } finally {
+        if (!cancelled) setIfcPropsLoading(false);
+      }
+    };
+
+    loadIfcProperties();
+    return () => {
+      cancelled = true;
+    };
+  }, [editor, ifcMeta, ifcAttrKey]);
+
   const parseVec3 = (value) => new THREE.Vector3(Number(value.x), Number(value.y), Number(value.z));
 
   const commitName = () => {
     if (!canEdit) return;
+    if (ifcMeta) {
+      const nextName = ifcName.trim();
+      if (nextName.length === 0) return;
+      updateIfcItemAttributes(editor, ifcMeta, { Name: nextName }).then(() => {
+        if (selected) selected.name = nextName;
+        setName(nextName);
+        editor.signals.objectChanged.dispatch(selected || null);
+        editor.signals.sceneGraphChanged.dispatch();
+      });
+      return;
+    }
     if ((selected.name || '') === name) return;
     editor.execute(new SetValueCommand(editor, selected, 'name', name));
   };
 
+  const commitIfcAttribute = () => {
+    if (!ifcMeta) return;
+    const key = String(ifcAttrKey || '').trim();
+    if (!key) return;
+    updateIfcItemAttributes(editor, ifcMeta, { [key]: ifcAttrValue }).then(() => {
+      setIfcProps((prev) => ({ ...(prev || {}), [key]: { value: ifcAttrValue } }));
+    });
+  };
+
   const commitPosition = () => {
     if (!canEdit) return;
+    if (ifcMeta) {
+      applyIfcElementPrs(editor, ifcMeta, { position: parseVec3(position) }).then(() => {
+        if (selected) editor.focus(selected);
+      });
+      return;
+    }
     editor.execute(new SetPositionCommand(editor, selected, parseVec3(position)));
   };
 
@@ -90,11 +210,24 @@ export function ObjectSection({ editor, selected }) {
       selected.rotation.order
     );
 
+    if (ifcMeta) {
+      applyIfcElementPrs(editor, ifcMeta, { rotation: next }).then(() => {
+        if (selected) editor.focus(selected);
+      });
+      return;
+    }
+
     editor.execute(new SetRotationCommand(editor, selected, next));
   };
 
   const commitScale = () => {
     if (!canEdit) return;
+    if (ifcMeta) {
+      applyIfcElementPrs(editor, ifcMeta, { scale: parseVec3(scale) }).then(() => {
+        if (selected) editor.focus(selected);
+      });
+      return;
+    }
     editor.execute(new SetScaleCommand(editor, selected, parseVec3(scale)));
   };
 
@@ -121,7 +254,16 @@ export function ObjectSection({ editor, selected }) {
         <div className="sidebar-content">
           <label>
             Name
-            <TextBoxComponent value={name} change={(args) => setName(String(args.value ?? ''))} blur={commitName} enabled={canEdit} />
+            <TextBoxComponent
+              value={ifcMeta ? ifcName : name}
+              change={(args) => {
+                const next = String(args.value ?? '');
+                if (ifcMeta) setIfcName(next);
+                else setName(next);
+              }}
+              blur={commitName}
+              enabled={canEdit}
+            />
           </label>
 
           <fieldset>
@@ -176,6 +318,30 @@ export function ObjectSection({ editor, selected }) {
             </div>
             <ButtonComponent iconCss="e-icons e-check" content="Apply Scale" onClick={commitScale} disabled={!canEdit} />
           </fieldset>
+
+          {ifcMeta && (
+            <fieldset>
+              <legend><span className="e-icons e-folder" /> IFC Properties</legend>
+              <div className="triplet-grid" style={{ gridTemplateColumns: '1fr' }}>
+                <div><strong>IFC Class:</strong> {ifcMeta.ifcClass}</div>
+                <div><strong>Express ID:</strong> {ifcMeta.expressId}</div>
+                {selected?.name ? <div><strong>Name:</strong> {selected.name}</div> : null}
+                <TextBoxComponent value={ifcAttrKey} change={(args) => setIfcAttrKey(String(args.value ?? ''))} />
+                <div className="triplet-grid" style={{ gridTemplateColumns: '1fr auto' }}>
+                  <TextBoxComponent value={ifcAttrValue} change={(args) => setIfcAttrValue(String(args.value ?? ''))} />
+                  <ButtonComponent iconCss="e-icons e-save" content="Save Attr" onClick={commitIfcAttribute} />
+                </div>
+                {ifcPropsLoading ? <div>Loading IFC data...</div> : null}
+                {ifcPropsError ? <div>{ifcPropsError}</div> : null}
+                {!ifcPropsLoading && !ifcPropsError && ifcPropertyRows.length === 0 ? <div>No IFC attributes found.</div> : null}
+                {!ifcPropsLoading && !ifcPropsError && ifcPropertyRows.map((row) => (
+                  <div key={row.key}>
+                    <strong>{row.key}:</strong> {row.value}
+                  </div>
+                ))}
+              </div>
+            </fieldset>
+          )}
 
           <ButtonComponent iconCss="e-icons e-focus" content="Focus" onClick={() => editor.focus(selected)} disabled={!selected} />
         </div>

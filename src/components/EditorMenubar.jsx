@@ -233,10 +233,25 @@ export function EditorMenubar({ editor, selected, historyVersion, savingStatus }
   };
 
   const handleImportFiles = async (event) => {
-    const files = event.target.files;
+    const files = Array.from(event.target.files || []);
     event.target.value = '';
     if (!files || files.length === 0) return;
-    await editor.loader.loadFiles(files);
+
+    const ifcFiles = files.filter((file) => file.name.toLowerCase().endsWith('.ifc'));
+    let importContext = undefined;
+
+    if (ifcFiles.length > 0) {
+      const firstIfc = ifcFiles[0];
+      const sceneName = firstIfc.name.replace(/\.ifc$/i, '').trim() || 'IFC Scene';
+      const sceneDoc = editor.createSceneDocumentMeta?.(sceneName, 'ifc');
+      if (sceneDoc?.id) {
+        importContext = { sceneDocumentId: sceneDoc.id, sourceType: 'ifc' };
+      }
+    } else if (editor.activeSceneDocumentId) {
+      importContext = { sceneDocumentId: editor.activeSceneDocumentId, sourceType: 'native' };
+    }
+
+    await editor.loader.loadFiles(files, undefined, importContext);
   };
 
   const handleExport = async () => {

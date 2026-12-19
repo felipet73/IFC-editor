@@ -60,6 +60,7 @@ function Editor() {
 		geometryChanged: new Signal(),
 
 		objectSelected: new Signal(),
+		ifcElementSelected: new Signal(),
 		objectFocused: new Signal(),
 
 		objectAdded: new Signal(),
@@ -89,6 +90,7 @@ function Editor() {
 
 		viewportCameraChanged: new Signal(),
 		viewportShadingChanged: new Signal(),
+		ghostModeChanged: new Signal(),
 
 		intersectionsDetected: new Signal(),
 
@@ -132,6 +134,7 @@ function Editor() {
 	this.mixer = new THREE.AnimationMixer( this.scene );
 
 	this.selected = null;
+	this.selectedIfcElement = null;
 	this.helpers = {};
 
 	this.cameras = {};
@@ -641,6 +644,44 @@ Editor.prototype = {
 	select: function ( object ) {
 
 		this.selector.select( object );
+
+	},
+
+	selectIfcElement: function ( ifcSelection ) {
+
+		const hasModel = !!( ifcSelection && ifcSelection.modelId );
+		const hasLocalId = Number.isFinite( Number( ifcSelection?.localId ) );
+		const hasLocalIds = Array.isArray( ifcSelection?.localIds ) && ifcSelection.localIds.length > 0;
+
+		const next = hasModel && ( hasLocalId || hasLocalIds ) ? {
+			modelId: String( ifcSelection.modelId ),
+			rootUuid: ifcSelection.rootUuid || null,
+			localId: hasLocalId ? Number( ifcSelection.localId ) : null,
+			localIds: hasLocalIds ? ifcSelection.localIds.map( ( id ) => Number( id ) ).filter( Number.isFinite ) : ( hasLocalId ? [ Number( ifcSelection.localId ) ] : [] ),
+			expressId: hasLocalId ? Number( ifcSelection.expressId ?? ifcSelection.localId ) : null,
+			ifcClass: typeof ifcSelection.ifcClass === 'string' && ifcSelection.ifcClass.length > 0 ? ifcSelection.ifcClass : 'IFCUNKNOWN',
+			objectUuid: ifcSelection.objectUuid || null,
+			groupType: ifcSelection.groupType || null,
+			label: ifcSelection.label || null
+		} : null;
+
+		if ( this.selectedIfcElement && next ) {
+
+			const same =
+				this.selectedIfcElement.modelId === next.modelId &&
+				this.selectedIfcElement.rootUuid === next.rootUuid &&
+				this.selectedIfcElement.localId === next.localId &&
+				JSON.stringify( this.selectedIfcElement.localIds || [] ) === JSON.stringify( next.localIds || [] ) &&
+				this.selectedIfcElement.objectUuid === next.objectUuid;
+
+			if ( same ) return;
+
+		}
+
+		if ( !this.selectedIfcElement && !next ) return;
+
+		this.selectedIfcElement = next;
+		this.signals.ifcElementSelected.dispatch( next );
 
 	},
 

@@ -15,6 +15,8 @@ export function EditorToolbar({ editor }) {
   const [space, setSpace] = useState('world');
   const [snapEnabled, setSnapEnabled] = useState(false);
   const [snapValue, setSnapValue] = useState(1);
+  const [autoFocusSelection, setAutoFocusSelection] = useState(() => editor.config.getKey('settings/ifc/autoFocusSelection') !== false);
+  const [ghostMode, setGhostMode] = useState(() => editor.config.getKey('settings/viewport/ghostMode') === true);
 
   useEffect(() => {
     const onMode = (value) => setMode(value || 'translate');
@@ -167,6 +169,26 @@ export function EditorToolbar({ editor }) {
         prefixIcon: 'e-icons e-select',
         tooltipText: 'Cycle Snap Step'
       },
+      {
+        id: 'autofocus',
+        text: 'Auto Focus',
+        prefixIcon: 'e-icons e-focus',
+        tooltipText: 'Auto focus IFC selection',
+        cssClass: autoFocusSelection ? 'toolbar-item-active' : ''
+      },
+      {
+        id: 'ghost',
+        text: 'Ghost',
+        prefixIcon: 'e-icons e-opacity',
+        tooltipText: 'Ghost non-selected elements',
+        cssClass: ghostMode ? 'toolbar-item-active' : ''
+      },
+      {
+        id: 'ghost-reset',
+        text: 'Reset Ghost',
+        prefixIcon: 'e-icons e-refresh',
+        tooltipText: 'Disable ghost and restore all'
+      },
       { type: 'Separator' },
       {
         id: 'collapse',
@@ -175,7 +197,7 @@ export function EditorToolbar({ editor }) {
         tooltipText: 'Collapse Toolbar'
       }
     ],
-    [mode, snapEnabled, snapValue, space]
+    [autoFocusSelection, ghostMode, mode, snapEnabled, snapValue, space]
   );
 
   const handleToolbarClick = (args) => {
@@ -196,6 +218,25 @@ export function EditorToolbar({ editor }) {
     }
     if (id === 'snap-step') {
       cycleSnapValue();
+      return;
+    }
+    if (id === 'autofocus') {
+      const next = !autoFocusSelection;
+      setAutoFocusSelection(next);
+      editor.config.setKey('settings/ifc/autoFocusSelection', next);
+      return;
+    }
+    if (id === 'ghost') {
+      const next = !ghostMode;
+      setGhostMode(next);
+      editor.config.setKey('settings/viewport/ghostMode', next);
+      editor.signals.ghostModeChanged.dispatch(next);
+      return;
+    }
+    if (id === 'ghost-reset') {
+      setGhostMode(false);
+      editor.config.setKey('settings/viewport/ghostMode', false);
+      editor.signals.ghostModeChanged.dispatch(false);
       return;
     }
     if (id === 'collapse') {

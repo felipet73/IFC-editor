@@ -11,6 +11,7 @@ import { unzipSync, strFromU8 } from 'three/addons/libs/fflate.module.js';
 function Loader( editor ) {
 
 	const scope = this;
+	let ifcRuntimePromise = null;
 
 	this.texturePath = '';
 
@@ -24,7 +25,7 @@ function Loader( editor ) {
 
 	};
 
-	this.loadFiles = function ( files, filesMap ) {
+	this.loadFiles = function ( files, filesMap, importContext ) {
 
 		if ( files.length > 0 ) {
 
@@ -53,7 +54,7 @@ function Loader( editor ) {
 
 			for ( let i = 0; i < files.length; i ++ ) {
 
-				scope.loadFile( files[ i ], manager );
+				scope.loadFile( files[ i ], manager, importContext );
 
 			}
 
@@ -61,7 +62,7 @@ function Loader( editor ) {
 
 	};
 
-	this.loadFile = function ( file, manager ) {
+	this.loadFile = function ( file, manager, importContext ) {
 
 		const filename = file.name;
 		const extension = filename.split( '.' ).pop().toLowerCase();
@@ -77,6 +78,33 @@ function Loader( editor ) {
 		} );
 
 		switch ( extension ) {
+
+			case 'ifc':
+
+			{
+
+				reader.addEventListener( 'load', async function ( event ) {
+
+					try {
+
+						const contents = event.target.result;
+						const object = await loadIfcObject( contents, filename, importContext );
+						applyImportContext( object, filename, importContext );
+						editor.execute( new AddObjectCommand( editor, object ) );
+
+					} catch ( error ) {
+
+						console.error( error );
+						alert( 'Failed to import IFC file.' );
+
+					}
+
+				}, false );
+				reader.readAsArrayBuffer( file );
+
+				break;
+
+			}
 
 			case '3dm':
 
@@ -788,6 +816,452 @@ function Loader( editor ) {
 		}
 
 	};
+
+	function applyImportContext( object, filename, importContext ) {
+
+		if ( !object ) return;
+		if ( !object.userData ) object.userData = {};
+
+		if ( filename && !object.name ) object.name = filename;
+
+		if ( importContext?.sceneDocumentId ) {
+
+			object.userData.sceneDocumentId = importContext.sceneDocumentId;
+
+		}
+
+		if ( importContext?.sourceType ) {
+
+			object.userData.sourceType = importContext.sourceType;
+
+		}
+
+		if ( importContext?.sourceType === 'ifc' ) {
+
+			object.userData.ifcModelRoot = true;
+
+		}
+
+	}
+
+	async function getIfcRuntime() {
+
+		if ( ifcRuntimePromise ) return ifcRuntimePromise;
+
+		ifcRuntimePromise = ( async () => {
+
+			const OBC = await import( '@thatopen/components' );
+			const components = new OBC.Components();
+			components.init();
+
+			const fragments = components.get( OBC.FragmentsManager );
+			const workerUrl = new URL( '@thatopen/fragments/dist/Worker/worker.mjs', import.meta.url );
+			fragments.init( workerUrl.href );
+
+			const ifcLoader = components.get( OBC.IfcLoader );
+			await ifcLoader.setup( {
+				autoSetWasm: false,
+				wasm: {
+					path: 'https://unpkg.com/web-ifc@0.0.74/',
+					absolute: true
+				}
+			} );
+
+			if ( !editor.runtime ) editor.runtime = {};
+			editor.runtime.ifc = {
+				components,
+				fragments,
+				ifcLoader,
+				models: [],
+				indicesByModelId: {},
+				indicesByRootUuid: {},
+				indicesByObjectUuid: {}
+			};
+
+			return { ifcLoader, fragments };
+
+		} )();
+
+		return ifcRuntimePromise;
+
+	}
+
+	function safeAttributeValue( attribute ) {
+
+		if ( attribute && typeof attribute === 'object' && 'value' in attribute ) {
+
+			return attribute.value;
+
+		}
+
+		return attribute;
+
+	}
+
+	function normalizeIfcClassName( value ) {
+
+		if ( typeof value !== 'string' || value.length === 0 ) return 'IFCUNKNOWN';
+		return value.toUpperCase();
+
+	}
+
+	function readIfcNodeClassName( node ) {
+
+		if ( !node ) return 'IFCUNKNOWN';
+		const raw =
+			node.ifcClass ??
+			node.type ??
+			node.category ??
+			safeAttributeValue( node._category ) ??
+			'';
+		return normalizeIfcClassName( String( raw ) );
+
+	}
+
+	function readIfcNodeLocalId( node ) {
+
+		if ( !node ) return null;
+		const candidates = [
+			node.localId,
+			node.expressID,
+			node.expressId,
+			safeAttributeValue( node?._localId )
+		];
+
+		for ( let i = 0; i < candidates.length; i ++ ) {
+
+			const value = Number( safeAttributeValue( candidates[ i ] ) );
+			if ( Number.isFinite( value ) && value > 0 ) return value;
+
+		}
+
+		return null;
+
+	}
+
+	function readLocalIdFromUserData( object ) {
+
+		if ( !object?.userData ) return null;
+		const candidates = [ 'localId', 'expressId', 'expressID', 'ifcLocalId', 'ifcExpressId' ];
+
+		for ( let i = 0; i < candidates.length; i ++ ) {
+
+			const key = candidates[ i ];
+			const value = Number( object.userData[ key ] );
+			if ( Number.isFinite( value ) ) return value;
+
+		}
+
+		return null;
+
+	}
+
+	function assignIfcEntriesToObjects( rootObject, entries, modelId ) {
+
+		const meshObjects = [];
+		rootObject.traverse( function ( child ) {
+
+			if ( child.isMesh ) meshObjects.push( child );
+
+		} );
+
+		const byLocalId = {};
+		for ( let i = 0; i < entries.length; i ++ ) {
+
+			byLocalId[ entries[ i ].localId ] = entries[ i ];
+
+		}
+
+		const used = new Set();
+
+		for ( let i = 0; i < meshObjects.length; i ++ ) {
+
+			const mesh = meshObjects[ i ];
+			const localId = readLocalIdFromUserData( mesh );
+			if ( localId === null ) continue;
+
+			const entry = byLocalId[ localId ];
+			if ( !entry || used.has( localId ) ) continue;
+
+			entry.objectUuid = mesh.uuid;
+			used.add( localId );
+
+		}
+
+		let nextIndex = 0;
+
+		for ( let i = 0; i < meshObjects.length; i ++ ) {
+
+			const mesh = meshObjects[ i ];
+			if ( entries.some( ( entry ) => entry.objectUuid === mesh.uuid ) ) continue;
+
+			while ( nextIndex < entries.length && used.has( entries[ nextIndex ].localId ) ) {
+
+				nextIndex ++;
+
+			}
+
+			const entry = entries[ nextIndex ];
+			if ( !entry ) break;
+
+			entry.objectUuid = mesh.uuid;
+			used.add( entry.localId );
+			nextIndex ++;
+
+		}
+
+		for ( let i = 0; i < entries.length; i ++ ) {
+
+			const entry = entries[ i ];
+			if ( !entry.objectUuid ) continue;
+
+			const mesh = rootObject.getObjectByProperty( 'uuid', entry.objectUuid );
+			if ( !mesh ) continue;
+
+			if ( !mesh.userData ) mesh.userData = {};
+			mesh.userData.ifc = {
+				modelId,
+				rootUuid: rootObject.uuid,
+				localId: entry.localId,
+				expressId: entry.localId,
+				ifcClass: entry.ifcClass
+			};
+
+			if ( entry.name && ( !mesh.name || mesh.name === 'Mesh' ) ) {
+
+				mesh.name = entry.name;
+
+			}
+
+		}
+
+	}
+
+	function registerIfcIndex( model, object, entries, importContext ) {
+
+		if ( !editor.runtime ) editor.runtime = {};
+		if ( !editor.runtime.ifc ) return;
+
+		const classMap = {};
+		const byLocalId = {};
+		const byObjectUuid = {};
+
+		for ( let i = 0; i < entries.length; i ++ ) {
+
+			const entry = entries[ i ];
+			byLocalId[ entry.localId ] = entry;
+
+			if ( !classMap[ entry.ifcClass ] ) classMap[ entry.ifcClass ] = [];
+			classMap[ entry.ifcClass ].push( entry );
+
+			if ( entry.objectUuid ) {
+
+				byObjectUuid[ entry.objectUuid ] = entry;
+
+			}
+
+		}
+
+		const index = {
+			modelId: model.modelId,
+			rootUuid: object.uuid,
+			sceneDocumentId: importContext?.sceneDocumentId || object.userData?.sceneDocumentId || null,
+			classMap,
+			levelGroups: [],
+			entries,
+			byLocalId,
+			byObjectUuid,
+			model
+		};
+
+		editor.runtime.ifc.indicesByModelId[ model.modelId ] = index;
+		editor.runtime.ifc.indicesByRootUuid[ object.uuid ] = index;
+
+		for ( const objectUuid in byObjectUuid ) {
+
+			editor.runtime.ifc.indicesByObjectUuid[ objectUuid ] = byObjectUuid[ objectUuid ];
+
+		}
+
+	}
+
+	function collectIfcStoreyGroups( spatialTree, entries ) {
+
+		if ( !spatialTree ) return [];
+		const entriesByLocalId = {};
+		const geometryLocalIdSet = new Set();
+
+		for ( let i = 0; i < entries.length; i ++ ) {
+
+			const entry = entries[ i ];
+			entriesByLocalId[ entry.localId ] = entry;
+			geometryLocalIdSet.add( entry.localId );
+
+		}
+
+		const groupsByStoreyId = {};
+
+		const visit = ( node, activeStoreyId ) => {
+
+			if ( !node ) return;
+
+			const category = readIfcNodeClassName( node );
+			let nextStoreyId = activeStoreyId;
+
+			const resolvedNodeLocalId = readIfcNodeLocalId( node );
+			if ( ( category === 'IFCBUILDINGSTOREY' || category === 'IFCBUILDINGSTORY' ) && Number.isFinite( resolvedNodeLocalId ) ) {
+
+				nextStoreyId = resolvedNodeLocalId;
+				if ( !groupsByStoreyId[ nextStoreyId ] ) {
+
+					groupsByStoreyId[ nextStoreyId ] = {
+						storeyLocalId: nextStoreyId,
+						storeyName: `Level ${ nextStoreyId }`,
+						localIds: new Set()
+					};
+
+				}
+
+			}
+
+			if ( Number.isFinite( resolvedNodeLocalId ) && nextStoreyId !== null && geometryLocalIdSet.has( resolvedNodeLocalId ) ) {
+
+				groupsByStoreyId[ nextStoreyId ]?.localIds.add( resolvedNodeLocalId );
+
+			}
+
+			const children = [];
+			if ( Array.isArray( node.children ) ) children.push( ...node.children );
+			if ( Array.isArray( node.elements ) ) children.push( ...node.elements );
+			for ( let i = 0; i < children.length; i ++ ) {
+
+				visit( children[ i ], nextStoreyId );
+
+			}
+
+		};
+
+		visit( spatialTree, null );
+
+		return Object.values( groupsByStoreyId ).map( ( group ) => {
+
+			const localIds = Array.from( group.localIds );
+			const entriesInGroup = localIds.map( ( id ) => entriesByLocalId[ id ] ).filter( Boolean );
+			return {
+				storeyLocalId: group.storeyLocalId,
+				storeyName: group.storeyName,
+				localIds,
+				entries: entriesInGroup
+			};
+
+		} ).filter( ( group ) => group.entries.length > 0 );
+
+	}
+
+	async function resolveIfcStoreyNames( model, levelGroups ) {
+
+		if ( levelGroups.length === 0 ) return levelGroups;
+
+		const storeyIds = levelGroups.map( ( group ) => Number( group.storeyLocalId ) ).filter( ( id ) => Number.isFinite( id ) && id > 0 );
+		if ( storeyIds.length === 0 ) return levelGroups;
+		const storeyData = await model.getItemsData( storeyIds );
+		const nameById = {};
+
+		for ( let i = 0; i < storeyData.length; i ++ ) {
+
+			const item = storeyData[ i ];
+			const localId = Number( safeAttributeValue( item?._localId ) );
+			const name = safeAttributeValue( item?.Name );
+			if ( Number.isFinite( localId ) && typeof name === 'string' && name.trim().length > 0 ) {
+
+				nameById[ localId ] = name.trim();
+
+			}
+
+		}
+
+		return levelGroups.map( ( group ) => ( {
+			...group,
+			storeyName: nameById[ group.storeyLocalId ] || group.storeyName
+		} ) );
+
+	}
+
+	async function buildIfcModelIndex( model, object, importContext ) {
+
+		const localIds = await model.getItemsIdsWithGeometry();
+		const itemData = await model.getItemsData( localIds );
+		const entries = [];
+
+		for ( let i = 0; i < itemData.length; i ++ ) {
+
+			const item = itemData[ i ] || {};
+			const localId = Number( safeAttributeValue( item._localId ) );
+			if ( !Number.isFinite( localId ) ) continue;
+
+			const ifcClass = normalizeIfcClassName( safeAttributeValue( item._category ) );
+			const itemName = safeAttributeValue( item.Name );
+
+			entries.push( {
+				localId,
+				expressId: localId,
+				ifcClass,
+				name: typeof itemName === 'string' && itemName.trim().length > 0 ? itemName.trim() : `${ ifcClass } #${ localId }`
+			} );
+
+		}
+
+		assignIfcEntriesToObjects( object, entries, model.modelId );
+		registerIfcIndex( model, object, entries, importContext );
+
+		try {
+
+			const spatialTree = await model.getSpatialStructure();
+			const rawLevelGroups = collectIfcStoreyGroups( spatialTree, entries );
+			const levelGroups = await resolveIfcStoreyNames( model, rawLevelGroups );
+			const index = editor.runtime?.ifc?.indicesByModelId?.[ model.modelId ];
+			if ( index ) index.levelGroups = levelGroups;
+
+		} catch ( error ) {
+
+			console.warn( 'IFC level grouping failed:', error );
+
+		}
+
+		if ( !object.userData ) object.userData = {};
+		object.userData.ifcModelId = model.modelId;
+
+	}
+
+	async function loadIfcObject( contents, filename, importContext ) {
+
+		const runtime = await getIfcRuntime();
+		const buffer = new Uint8Array( contents );
+		const model = await runtime.ifcLoader.load( buffer, false, filename || 'IFC Model' );
+		model.useCamera( editor.viewportCamera || editor.camera );
+
+		if ( editor.runtime?.ifc?.models ) {
+
+			editor.runtime.ifc.models.push( model );
+
+		}
+
+		const object = model.object;
+		object.name = filename || object.name || 'IFC Model';
+
+		try {
+
+			await buildIfcModelIndex( model, object, importContext );
+
+		} catch ( error ) {
+
+			console.warn( 'IFC metadata indexing failed:', error );
+
+		}
+
+		return object;
+
+	}
 
 	function handleJSON( data ) {
 

@@ -27,7 +27,9 @@ function Config() {
 		'settings/shortcuts/rotate': 'e',
 		'settings/shortcuts/scale': 'r',
 		'settings/shortcuts/undo': 'z',
-		'settings/shortcuts/focus': 'f'
+		'settings/shortcuts/focus': 'f',
+		'settings/ifc/autoFocusSelection': true,
+		'settings/viewport/ghostMode': false
 	};
 
 	if ( window.localStorage[ name ] === undefined ) {
